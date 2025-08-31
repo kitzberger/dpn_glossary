@@ -136,14 +136,22 @@ class ParserService implements SingletonInterface
             if (!($this->settings['useCachingFramework'] ?? true)) {
                 $terms = $termRepository->findByNameLength();
             } else {
-                $cacheIdentifier = sha1('termsByNameLength' . $querySettings->getLanguageUid() . '_' . implode('', $querySettings->getStoragePageIds()));
+                $cacheIdentifier = sha1(
+                    sprintf('termsByNameLength_%s_%s', $querySettings->getLanguageUid(), implode('', $querySettings->getStoragePageIds()))
+                );
                 $terms = $termsCache->get($cacheIdentifier);
 
                 // If $terms is empty, it hasn't been cached. Calculate the value and store it in the cache:
                 if (empty($terms)) {
                     $terms = $termRepository->findByNameLength();
                     // Save value in cache
-                    $termsCache->set($cacheIdentifier, $terms, ['dpnglossary_termscache']);
+                    $termsCache->set($cacheIdentifier, $terms, [
+                        ...array_map(
+                            fn(int $storagePid) => sprintf('storage-%d', $storagePid),
+                            $querySettings->getStoragePageIds()
+                        ),
+                        sprintf('language-%d', $querySettings->getLanguageUid()),
+                    ]);
                 }
             }
 
@@ -410,11 +418,7 @@ class ParserService implements SingletonInterface
                         continue;
                     }
 
-                    $synonymTermObject->{
-                    ($this->settings['useTermForSynonymParsingDataWrap'] ?? false)
-                        ? 'setParsingName'
-                        : 'setName'
-                    }(
+                    $synonymTermObject->{($this->settings['useTermForSynonymParsingDataWrap'] ?? false) ? 'setParsingName' : 'setName'}(
                         $synonym->getName()
                     );
 

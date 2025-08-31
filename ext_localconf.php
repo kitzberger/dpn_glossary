@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use Featdd\DpnGlossary\Controller\TermController;
 use Featdd\DpnGlossary\Hook\ContentPostProcHook;
+use Featdd\DpnGlossary\Hook\DataHandlerClearCachePostProcHook;
 use Featdd\DpnGlossary\Routing\Aspect\StaticMultiRangeMapper;
 use Featdd\DpnGlossary\Updates\PluginCTypeMigrationUpdateWizard;
 use Featdd\DpnGlossary\Updates\PluginSwitchableControllerMigrationUpdateWizard;
@@ -56,6 +57,7 @@ call_user_func(
         $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['ext/install']['update'][PluginCTypeMigrationUpdateWizard::class] = PluginCTypeMigrationUpdateWizard::class;
         $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['ext/install']['update'][PluginSwitchableControllerMigrationUpdateWizard::class] = PluginSwitchableControllerMigrationUpdateWizard::class;
         $GLOBALS['TYPO3_CONF_VARS']['SYS']['routing']['aspects']['StaticMultiRangeMapper'] = StaticMultiRangeMapper::class;
+        $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['clearCachePostProc']['dpn_glossary'] = DataHandlerClearCachePostProcHook::class . '->clearCache';
 
         if (false === isset($GLOBALS['TYPO3_CONF_VARS']['SYS']['caching']['cacheConfigurations']['dpnglossary_termscache'])) {
             $GLOBALS['TYPO3_CONF_VARS']['SYS']['caching']['cacheConfigurations']['dpnglossary_termscache'] = [];
