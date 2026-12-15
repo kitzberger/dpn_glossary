@@ -26,12 +26,12 @@ class ParserUtility
     private const TEMP_META_TAG = '<meta content="text/html; charset=utf-8" http-equiv="Content-Type" data-dpnglossary-temp-meta>';
     public const DEFAULT_TAG = 'DPNGLOSSARY';
     public const UMLAUT_MATCHING_GROUPS = [
-        'ä' => '(Ä|ä)',
-        'Ä' => '(Ä|ä)',
-        'ö' => '(Ö|ö)',
-        'Ö' => '(Ö|ö)',
-        'ü' => '(Ü|ü)',
-        'Ü' => '(Ü|ü)',
+        'ä' => '(?:Ä|ä)',
+        'Ä' => '(?:Ä|ä)',
+        'ö' => '(?:Ö|ö)',
+        'Ö' => '(?:Ö|ö)',
+        'ü' => '(?:Ü|ü)',
+        'Ü' => '(?:Ü|ü)',
     ];
 
     /**
@@ -125,19 +125,20 @@ class ParserUtility
      *
      * @param \DOMText $DOMText
      * @param string $replacement
+     * @param \DOMDocument|null $scratchDOM
      * @return void
      */
-    public static function domTextReplacer(DOMText $DOMText, string $replacement): void
+    public static function domTextReplacer(DOMText $DOMText, string $replacement, ?DOMDocument $scratchDOM = null): void
     {
         if (false === empty(trim($replacement))) {
-            $tempDOM = new DOMDocument();
+            $scratchDOM ??= new DOMDocument();
             // use XHTML tag for avoiding UTF-8 encoding problems
-            $tempDOM->loadHTML('<?xml encoding="UTF-8">' . '<!DOCTYPE html><html><head><meta content="text/html; charset=utf-8" http-equiv="Content-Type"></head><body><div id="replacement">' . $replacement . '</div></body></html>');
+            $scratchDOM->loadHTML('<?xml encoding="UTF-8">' . '<!DOCTYPE html><html><head><meta content="text/html; charset=utf-8" http-equiv="Content-Type"></head><body><div id="replacement">' . $replacement . '</div></body></html>');
 
             $replacementNode = $DOMText->ownerDocument->createDocumentFragment();
 
             /** @var \DOMElement $tempDOMChild */
-            foreach ($tempDOM->getElementById('replacement')->childNodes as $tempDOMChild) {
+            foreach ($scratchDOM->getElementById('replacement')->childNodes as $tempDOMChild) {
                 $tempChild = $DOMText->ownerDocument->importNode($tempDOMChild, true);
                 $replacementNode->appendChild($tempChild);
             }

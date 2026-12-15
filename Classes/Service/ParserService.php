@@ -17,7 +17,6 @@ namespace Featdd\DpnGlossary\Service;
 use Closure;
 use DOMDocument;
 use DOMNode;
-use DOMNodeList;
 use DOMText;
 use DOMXPath;
 use Featdd\DpnGlossary\Domain\Model\TermInterface;
@@ -397,6 +396,26 @@ class ParserService implements SingletonInterface
         // extract the tags once — the query does not depend on the term
         $DOMTags = $DOMXPath->query($xpathQuery, $DOMNodeToParse);
 
+        // Snapshot text nodes with pre-computed HTML serialization
+        $textNodes = [];
+        foreach ($DOMTags as $DOMTag) {
+            foreach ($DOMTag->childNodes as $childNode) {
+                if ($childNode instanceof DOMText) {
+                    $html = $childNode->ownerDocument->saveHTML($childNode);
+                    if (str_contains($html, "\xC2\xA0")) {
+                        $html = str_replace("\xC2\xA0", '&nbsp;', $html);
+                    }
+                    $textNodes[] = [$childNode, $html];
+                }
+            }
+        }
+
+        // Build alternation regex and dispatch maps from all eligible terms + synonyms
+        $dispatchExact = [];
+        $dispatchLower = [];
+        $alternationParts = [];
+        $useTermForSynonymParsingDataWrap = (bool)($this->settings['useTermForSynonymParsingDataWrap'] ?? false);
+
         foreach ($this->terms as $term) {
             /** @var \Featdd\DpnGlossary\Domain\Model\TermInterface $termObject */
             $termObject = clone $term['term'];
@@ -428,9 +447,29 @@ class ParserService implements SingletonInterface
                 continue;
             }
 
-            if (!$isPriorisedSynonymParsing) {
-                $this->domTagsParser($DOMTags, $termObject, $replacements, $wrapperClosure);
+            $caseSensitive = $termObject->isCaseSensitive();
+
+            // Build term entry
+            $name = $termObject->getParsingName();
+            $quotedTerm = preg_quote($name, '#');
+
+            if (!$caseSensitive) {
+                $quotedTerm = ParserUtility::replaceTermUmlautsWithMatchingGroups($quotedTerm);
             }
+
+            $termPattern = $caseSensitive
+                ? $quotedTerm
+                : '(?i:' . $quotedTerm . ')';
+
+            $termEntry = [
+                'term' => $termObject,
+                'budget' => &$replacements,
+                'isSynonym' => false,
+                'synonymName' => null,
+            ];
+
+            // Build synonym entries
+            $synonymEntries = [];
 
             if ($isParseSynonyms) {
                 $synonymTermObject = clone $termObject;
@@ -440,31 +479,120 @@ class ParserService implements SingletonInterface
                         continue;
                     }
 
-                    $synonymTermObject->{($this->settings['useTermForSynonymParsingDataWrap'] ?? false) ? 'setParsingName' : 'setName'}(
-                        $synonym->getName()
-                    );
+                    $synonymName = $synonym->getName();
+                    $quotedSynonym = preg_quote($synonymName, '#');
+
+                    if (!$caseSensitive) {
+                        $quotedSynonym = ParserUtility::replaceTermUmlautsWithMatchingGroups($quotedSynonym);
+                    }
+
+                    $synonymPattern = $caseSensitive
+                        ? $quotedSynonym
+                        : '(?i:' . $quotedSynonym . ')';
 
                     if ($isMaxReplacementPerPageRespectSynonyms) {
-                        $this->domTagsParser(
-                            $DOMTags,
-                            $synonymTermObject,
-                            $replacements,
-                            $wrapperClosure
-                        );
+                        $synonymBudget = &$replacements;
                     } else {
-                        $noReplacementCount = -1;
-                        $this->domTagsParser(
-                            $DOMTags,
-                            $synonymTermObject,
-                            $noReplacementCount,
-                            $wrapperClosure
-                        );
+                        $synonymBudget = -1;
                     }
+
+                    $synonymEntries[] = [
+                        'pattern' => $synonymPattern,
+                        'dispatchKey' => $caseSensitive ? $synonymName : mb_strtolower($synonymName),
+                        'entry' => [
+                            'term' => $synonymTermObject,
+                            'budget' => &$synonymBudget,
+                            'isSynonym' => true,
+                            'synonymName' => $synonymName,
+                        ],
+                    ];
                 }
             }
 
-            if ($isPriorisedSynonymParsing) {
-                $this->domTagsParser($DOMTags, $termObject, $replacements, $wrapperClosure);
+            // Order: synonyms first if priorised, otherwise term first
+            $termEntryData = [
+                'pattern' => $termPattern,
+                'dispatchKey' => $caseSensitive ? $name : mb_strtolower($name),
+                'entry' => $termEntry,
+            ];
+
+            $orderedEntries = $isPriorisedSynonymParsing
+                ? array_merge($synonymEntries, [$termEntryData])
+                : array_merge([$termEntryData], $synonymEntries);
+
+            // Add to alternation and dispatch maps
+            foreach ($orderedEntries as $orderedEntry) {
+                $alternationParts[] = $orderedEntry['pattern'];
+                if ($caseSensitive) {
+                    $dispatchExact[$orderedEntry['dispatchKey']] = $orderedEntry['entry'];
+                } else {
+                    $dispatchLower[$orderedEntry['dispatchKey']] = $orderedEntry['entry'];
+                }
+            }
+        }
+
+        // Process text nodes with single-pass alternation regex
+        if (count($alternationParts) > 0 && count($textNodes) > 0) {
+            $wrapChars = self::$additionalRegexWrapCharacters . $this->settingsRegexWrapCharacters;
+            $alternation = implode('|', $alternationParts);
+
+            $regex = '#' .
+                '(^|\G|[\s>[:punct:]]|<br*>' . $wrapChars . ')' .
+                '(' . $alternation . ')' .
+                '($|[\s<[:punct:]]|<br*>' . $wrapChars . ')' .
+                '(?![^<]*>|[^<>]*</)' .
+                '#';
+
+            $scratchDOM = new DOMDocument();
+
+            foreach ($textNodes as [$DOMText, $html]) {
+                $replacement = preg_replace_callback(
+                    $regex,
+                    function (array $match) use (
+                        &$dispatchExact,
+                        &$dispatchLower,
+                        $wrapperClosure,
+                        $useTermForSynonymParsingDataWrap
+                    ) {
+                        $matchedText = $match[2];
+
+                        // Dispatch: try exact (CS) first, then lowercased (CI)
+                        if (isset($dispatchExact[$matchedText])) {
+                            $entry = $dispatchExact[$matchedText];
+                        } else {
+                            $key = mb_strtolower($matchedText);
+                            $entry = $dispatchLower[$key] ?? null;
+                        }
+
+                        if ($entry === null) {
+                            return $match[0];
+                        }
+
+                        // Check and decrement budget
+                        if ($entry['budget'] === 0) {
+                            return $match[0];
+                        }
+                        if ($entry['budget'] > 0) {
+                            $entry['budget']--;
+                        }
+
+                        // Configure term object for wrapping
+                        $term = $entry['term'];
+                        $term->setParsingName($matchedText);
+
+                        if ($entry['isSynonym'] && !$useTermForSynonymParsingDataWrap) {
+                            $term->setName($entry['synonymName']);
+                            $term->setParsingName($matchedText);
+                        }
+
+                        return $match[1] . $wrapperClosure($term) . $match[3];
+                    },
+                    $html
+                );
+
+                if ($replacement !== $html) {
+                    ParserUtility::domTextReplacer($DOMText, $replacement, $scratchDOM);
+                }
             }
         }
 
@@ -483,139 +611,6 @@ class ParserService implements SingletonInterface
 
         // return the parsed html page and remove XHTML tag which is not needed anymore
         return str_replace('<?xml encoding="UTF-8">', '', $parsedHtml);
-    }
-
-    /**
-     * @param \DOMNodeList $domTags
-     * @param \Featdd\DpnGlossary\Domain\Model\ParserTerm $term
-     * @param int $replacements
-     * @param \Closure $wrapperClosure
-     */
-    protected function domTagsParser(
-        DOMNodeList $domTags,
-        TermInterface $term,
-        int &$replacements,
-        Closure $wrapperClosure
-    ): void {
-        // call the nodereplacer for each node to parse its content
-        /** @var \DOMNode $DOMTag */
-        foreach ($domTags as $DOMTag) {
-            /** @var \DOMNode $childNode */
-            for ($i = 0; $i < $DOMTag->childNodes->length; $i++) {
-                $childNode = $DOMTag->childNodes->item($i);
-
-                if ($childNode instanceof DOMText) {
-                    $text = preg_replace(
-                        '#\x{00a0}#u',
-                        '&nbsp;',
-                        $childNode->ownerDocument->saveHTML($childNode)
-                    );
-
-                    $parsedText = $this->regexParser($text, $term, $replacements, $wrapperClosure);
-
-                    // Only rebuild the node if the term was found, loading
-                    // a temporary DOM per text node and term is expensive
-                    if ($parsedText !== $text) {
-                        ParserUtility::domTextReplacer($childNode, $parsedText);
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Regex parser for terms on a text string
-     *
-     * @param string $text
-     * @param \Featdd\DpnGlossary\Domain\Model\TermInterface $term
-     * @param int $replacements
-     * @param \Closure $wrapperClosure
-     * @return string
-     */
-    protected function regexParser(
-        string $text,
-        TermInterface $term,
-        int &$replacements,
-        Closure $wrapperClosure
-    ): string {
-        // Try simple search first to save performance
-        if (mb_stripos($text, $term->getParsingName()) === false) {
-            return $text;
-        }
-
-        $quotedTerm = preg_quote($term->getParsingName(), '#');
-        $umlautsInTerm = count(
-            array_intersect(
-                mb_str_split($quotedTerm),
-                array_keys(ParserUtility::UMLAUT_MATCHING_GROUPS)
-            )
-        );
-        $matchArrayEndingCharacterIndex = 3;
-
-        if (!$term->isCaseSensitive() && $umlautsInTerm > 0) {
-            $matchArrayEndingCharacterIndex += $umlautsInTerm;
-            $quotedTerm = ParserUtility::replaceTermUmlautsWithMatchingGroups($quotedTerm);
-        }
-
-        /*
-         * Regex Explanation:
-         * Group 1: (^|[\s\>[:punct:]]|<br*>)
-         *  ^         = can be begin of the string
-         *  \G        = can match another matchs end
-         *  \s        = can have space before term
-         *  \>        = can have a > before term (end of some tag)
-         *  [:punct:] = can have punctuation characters like .,?!& etc. before term
-         *  <br*>   = can have a "br" tag before
-         *
-         * Group 2: (' . preg_quote($term->getName()) . ')
-         *  The term to find, preg_quote() escapes special chars
-         *
-         * Group 3: ($|[\s\<[:punct:]]|<br*>)
-         *  Same as Group 1 but with end of string and < (start of some tag)
-         *
-         * Group 4: (?![^<]*>|[^<>]*</)
-         *  This Group protects any children element of the tag which should be parsed
-         *  ?!        = negative lookahead
-         *  [^<]*>    = match is between < & > and some other character
-         *              avoids parsing terms in self-closing tags
-         *              example: <TERM> will work <TERM > not
-         *  [^<>]*</ = match is between some tag and tag ending
-         *              example: < or >TERM</>
-         *
-         * Flags:
-         * i = ignores camel case
-         */
-        $additionalRegexWrapCharacters = self::$additionalRegexWrapCharacters . $this->settingsRegexWrapCharacters;
-
-        $regex = '#' .
-            '(^|\G|[\s>[:punct:]]|<br*>' . $additionalRegexWrapCharacters . ')' .
-            '(' . $quotedTerm . ')' .
-            '($|[\s<[:punct:]]|<br*>' . $additionalRegexWrapCharacters . ')' .
-            '(?![^<]*>|[^<>]*</)' .
-            '#' .
-            ($term->isCaseSensitive() ? '' : 'i');
-
-        // replace callback
-        $callback = function (array $match) use (
-            $term,
-            &$replacements,
-            $wrapperClosure,
-            $matchArrayEndingCharacterIndex
-        ) {
-            //decrease replacement counter
-            if (0 < $replacements) {
-                $replacements--;
-            }
-
-            // Use term match to keep original camel case
-            $term->setParsingName($match[2]);
-
-            // Wrap replacement with original chars
-            return $match[1] . $wrapperClosure($term) . $match[$matchArrayEndingCharacterIndex];
-        };
-
-        // Use callback to keep allowed chars around the term and his camel case
-        return (string)preg_replace_callback($regex, $callback, $text, $replacements);
     }
 
     /**
