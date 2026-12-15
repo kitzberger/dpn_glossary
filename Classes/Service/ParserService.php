@@ -304,53 +304,30 @@ class ParserService implements SingletonInterface
 
         $isLimitToXpath = !empty($limitParsingId);
 
-        if (!$isLimitToXpath) {
-            // Load Page HTML in DOM and check if HTML is valid else abort
-            // use XHTML tag for avoiding UTF-8 encoding problems
-            if (!$DOM->loadHTML('<?xml encoding="UTF-8">' . $protectedHtml)) {
-                throw new Exception('Parsers DOM Document could\'nt load the html');
-            }
-
-            /** @var \DOMNode $DOMNodeToParse */
-            $DOMNodeToParse = $DOM->getElementsByTagName('body')->item(0);
-        } else {
-            // Create new DOMDocument for separately holding the whole HTML
-            $DOMpage = new DOMDocument();
-
-            // Load Page HTML in DOM...
-            if (!$DOMpage->loadHTML('<?xml encoding="UTF-8">' . $protectedHtml)) {
-                throw new Exception('Parsers DOM Document could\'nt load the html');
-            }
-
-            // Init DOMXPath with separate DOMDocument
-            $DOMXPathPage = new DOMXPath($DOMpage);
-
-            // Extract the DOM Node to wich the parser should limit its parsing
-            /** @var \DOMNode $DOMcontent */
-            $DOMcontent = $DOMXPathPage
-                ->query(
-                    '//*[@id="' . $limitParsingId . '"]',
-                    $DOMpage->getElementsByTagName('body')->item(0)
-                )
-                ->item(0);
-
-            // Abort if the id for limited parsing was not found
-            if (!$DOMcontent instanceof DOMNode) {
-                return $html;
-            }
-
-            // Only load the extracted nodes content into the main DOM Document for parsing
-            if (!$DOM->loadHTML('<?xml encoding="UTF-8">' . ParserUtility::injectTemporaryUtf8MetaTag($DOMpage->saveHTML($DOMcontent)))) {
-                throw new Exception('Parsers DOM Document could\'nt load the html');
-            }
-
-            // Extract the node again from the main DOM
-            /** @var \DOMNode $DOMNodeToParse */
-            $DOMNodeToParse = $DOM->getElementById($limitParsingId);
+        // Load Page HTML in DOM and check if HTML is valid else abort
+        // use XHTML tag for avoiding UTF-8 encoding problems
+        if (!$DOM->loadHTML('<?xml encoding="UTF-8">' . $protectedHtml)) {
+            throw new Exception('Parsers DOM Document could\'nt load the html');
         }
 
         // Init DOMXPath with main DOMDocument
         $DOMXPath = new DOMXPath($DOM);
+
+        if (!$isLimitToXpath) {
+            /** @var \DOMNode $DOMNodeToParse */
+            $DOMNodeToParse = $DOM->getElementsByTagName('body')->item(0);
+        } else {
+            // Extract the DOM Node to which the parser should limit its parsing
+            /** @var \DOMNode $DOMNodeToParse */
+            $DOMNodeToParse = $DOMXPath
+                ->query('//*[@id="' . $limitParsingId . '"]')
+                ->item(0);
+
+            // Abort if the id for limited parsing was not found
+            if (!$DOMNodeToParse instanceof DOMNode) {
+                return $html;
+            }
+        }
 
         // This can be changed to "$this->termWrapper(...)" when dropping PHP 8.0 support
         $wrapperClosure = Closure::fromCallable([$this, 'termWrapper']);
@@ -406,7 +383,7 @@ class ParserService implements SingletonInterface
                     $xpathQuery .= ' | ';
                 }
 
-                $xpathQuery .= '//' . $tag;
+                $xpathQuery .= './/' . $tag;
 
                 // if forbidden parsing tag classes given add them to xpath query
                 if (count($forbiddenParsingTagClasses) > 0) {
@@ -484,20 +461,7 @@ class ParserService implements SingletonInterface
             }
         }
 
-        if (!$isLimitToXpath) {
-            $parsedHtml = $DOM->saveHTML();
-        } else {
-            // Extract the original node from the separate DOM
-            $originalContentDOMNode = $DOMpage->getElementById($limitParsingId);
-            // Import the processed node into the separate DOM
-            $parsedContentDOMNode = $DOMpage->importNode($DOMNodeToParse, true);
-            // Replace the parsed node in the separate DOM
-            $originalContentDOMNode
-                ->parentNode
-                ->replaceChild($parsedContentDOMNode, $originalContentDOMNode);
-
-            $parsedHtml = $DOMpage->saveHTML();
-        }
+        $parsedHtml = $DOM->saveHTML();
 
         // Reverse DOM sideffects protection and apply some repairs for some unwanted HTML5 adjustments from DOM
         $parsedHtml = ParserUtility::removeTemporaryUtf8MetaTag(
