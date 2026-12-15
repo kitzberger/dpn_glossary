@@ -344,6 +344,59 @@ class ParserService implements SingletonInterface
 
         $currentUrl = strtok((string)$request->getUri(), '?');
 
+        $xpathQuery = '';
+
+        // iterate over tags which are defined to be parsed
+        foreach ($tags as $tag) {
+            if (!empty($xpathQuery)) {
+                $xpathQuery .= ' | ';
+            }
+
+            $xpathQuery .= './/' . $tag;
+
+            // Build predicate conditions
+            $conditions = [];
+
+            // if forbidden parsing tag classes given add them to xpath query
+            if (count($forbiddenParsingTagClasses) > 0) {
+                $conditions[] = 'not(contains(@class, \'' .
+                    implode(
+                        '\') or contains(@class, \'',
+                        $forbiddenParsingTagClasses
+                    ) .
+                    '\'))';
+            }
+
+            /*
+             * Due to PHP still uses XPath 1.0 up to its latest versions we still have to use "contains" here.
+             * It would make more sense to use the function "matches", but this is only supported from version 2.0.
+             * This inevitably leads to the problem that contains also matches if the class is concatenated.
+             * Example: class="example-andmore" using "contains" for "example" still matches, although it's different
+             */
+
+            // if forbidden parent classes given add them to xpath query
+            if (count($forbiddenParentClasses) > 0) {
+                $conditions[] = 'not(./ancestor::*[contains(@class, \'' .
+                    implode(
+                        '\')] or ./ancestor::*[contains(@class, \'',
+                        $forbiddenParentClasses
+                    ) .
+                    '\')])';
+            }
+
+            // if forbidden parent tags given add them to xpath query
+            foreach ($forbiddenParentTags as $forbiddenParentTag) {
+                $conditions[] = 'not(ancestor::' . $forbiddenParentTag . ')';
+            }
+
+            if (count($conditions) > 0) {
+                $xpathQuery .= '[' . implode(' and ', $conditions) . ']';
+            }
+        }
+
+        // extract the tags once — the query does not depend on the term
+        $DOMTags = $DOMXPath->query($xpathQuery, $DOMNodeToParse);
+
         foreach ($this->terms as $term) {
             /** @var \Featdd\DpnGlossary\Domain\Model\TermInterface $termObject */
             $termObject = clone $term['term'];
@@ -375,52 +428,8 @@ class ParserService implements SingletonInterface
                 continue;
             }
 
-            $xpathQuery = '';
-
-            // iterate over tags which are defined to be parsed
-            foreach ($tags as $tag) {
-                if (!empty($xpathQuery)) {
-                    $xpathQuery .= ' | ';
-                }
-
-                $xpathQuery .= './/' . $tag;
-
-                // if forbidden parsing tag classes given add them to xpath query
-                if (count($forbiddenParsingTagClasses) > 0) {
-                    $xpathQuery .= '[not(contains(@class, \'' .
-                        implode(
-                            '\') or contains(@class, \'',
-                            $forbiddenParsingTagClasses
-                        ) .
-                        '\'))';
-
-                    $xpathQuery = count($forbiddenParentClasses) > 0 ? $xpathQuery . ' and ' : $xpathQuery . ']';
-                }
-
-                /*
-                 * Due to PHP still uses XPath 1.0 up to its latest versions we still have to use "contains" here.
-                 * It would make more sense to use the function "matches", but this is only supported from version 2.0.
-                 * This inevitably leads to the problem that contains also matches if the class is concatenated.
-                 * Example: class="example-andmore" using "contains" for "example" still matches, although it's different
-                 */
-
-                // if forbidden parent classes given add them to xpath query
-                if (count($forbiddenParentClasses) > 0) {
-                    $xpathQuery .= (count($forbiddenParsingTagClasses) > 0 ? '' : '[') .
-                        'not(./ancestor::*[contains(@class, \'' .
-                        implode(
-                            '\')] or ./ancestor::*[contains(@class, \'',
-                            $forbiddenParentClasses
-                        ) .
-                        '\')])]';
-                }
-            }
-
-            // extract the tags
-            $DOMTags = $DOMXPath->query($xpathQuery, $DOMNodeToParse);
-
             if (!$isPriorisedSynonymParsing) {
-                $this->domTagsParser($DOMTags, $termObject, $replacements, $wrapperClosure, $forbiddenParentTags);
+                $this->domTagsParser($DOMTags, $termObject, $replacements, $wrapperClosure);
             }
 
             if ($isParseSynonyms) {
@@ -440,8 +449,7 @@ class ParserService implements SingletonInterface
                             $DOMTags,
                             $synonymTermObject,
                             $replacements,
-                            $wrapperClosure,
-                            $forbiddenParentTags
+                            $wrapperClosure
                         );
                     } else {
                         $noReplacementCount = -1;
@@ -449,15 +457,14 @@ class ParserService implements SingletonInterface
                             $DOMTags,
                             $synonymTermObject,
                             $noReplacementCount,
-                            $wrapperClosure,
-                            $forbiddenParentTags
+                            $wrapperClosure
                         );
                     }
                 }
             }
 
             if ($isPriorisedSynonymParsing) {
-                $this->domTagsParser($DOMTags, $termObject, $replacements, $wrapperClosure, $forbiddenParentTags);
+                $this->domTagsParser($DOMTags, $termObject, $replacements, $wrapperClosure);
             }
         }
 
@@ -483,48 +490,33 @@ class ParserService implements SingletonInterface
      * @param \Featdd\DpnGlossary\Domain\Model\ParserTerm $term
      * @param int $replacements
      * @param \Closure $wrapperClosure
-     * @param string[] $forbiddenParentTags
      */
     protected function domTagsParser(
         DOMNodeList $domTags,
         TermInterface $term,
         int &$replacements,
-        Closure $wrapperClosure,
-        array $forbiddenParentTags
+        Closure $wrapperClosure
     ): void {
         // call the nodereplacer for each node to parse its content
         /** @var \DOMNode $DOMTag */
         foreach ($domTags as $DOMTag) {
-            // get parent tags from root tree string
-            $parentTags = explode(
-                '/',
-                preg_replace(
-                    '#\[([^]]*)]#',
-                    '',
-                    substr($DOMTag->parentNode->getNodePath(), 1)
-                )
-            );
+            /** @var \DOMNode $childNode */
+            for ($i = 0; $i < $DOMTag->childNodes->length; $i++) {
+                $childNode = $DOMTag->childNodes->item($i);
 
-            // check if element is children of a forbidden parent
-            if (0 === count(array_intersect($parentTags, $forbiddenParentTags))) {
-                /** @var \DOMNode $childNode */
-                for ($i = 0; $i < $DOMTag->childNodes->length; $i++) {
-                    $childNode = $DOMTag->childNodes->item($i);
+                if ($childNode instanceof DOMText) {
+                    $text = preg_replace(
+                        '#\x{00a0}#u',
+                        '&nbsp;',
+                        $childNode->ownerDocument->saveHTML($childNode)
+                    );
 
-                    if ($childNode instanceof DOMText) {
-                        $text = preg_replace(
-                            '#\x{00a0}#u',
-                            '&nbsp;',
-                            $childNode->ownerDocument->saveHTML($childNode)
-                        );
+                    $parsedText = $this->regexParser($text, $term, $replacements, $wrapperClosure);
 
-                        $parsedText = $this->regexParser($text, $term, $replacements, $wrapperClosure);
-
-                        // Only rebuild the node if the term was found, loading
-                        // a temporary DOM per text node and term is expensive
-                        if ($parsedText !== $text) {
-                            ParserUtility::domTextReplacer($childNode, $parsedText);
-                        }
+                    // Only rebuild the node if the term was found, loading
+                    // a temporary DOM per text node and term is expensive
+                    if ($parsedText !== $text) {
+                        ParserUtility::domTextReplacer($childNode, $parsedText);
                     }
                 }
             }
